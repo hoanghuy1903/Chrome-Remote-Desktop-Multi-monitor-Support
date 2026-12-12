@@ -18,6 +18,9 @@
   if (window.name.startsWith('crdmm_viewer_') || location.protocol === 'about:') return;
 
   const KEY = 'crdmm';
+  // Bump with every change, so a CRD tab's console shows which build it is running
+  // (the manifest version only changes on releases).
+  const BUILD = '2026-12-11a';
   const DEFAULTS = {
     layout: 'auto',      // single-video mode only: auto | columns | rows | custom
     count: 2,
@@ -323,7 +326,8 @@ ${list.map((u, i) => {
     if (cursorHost && cursorHost.isConnected) return cursorHost;
     const u = getUnits().list[0];
     let el = u && u.el;
-    while (el && !(el.style && el.style.getPropertyValue('--cursor-image'))) el = el.parentElement;
+    // Skip the grid: the extension sets its own (scaled) --cursor-image there.
+    while (el && (!(el.style && el.style.getPropertyValue('--cursor-image')) || 'crdmmGrid' in el.dataset)) el = el.parentElement;
     cursorHost = el || null;
     if (cursorObserver) cursorObserver.disconnect();
     if (cursorHost) {
@@ -344,6 +348,24 @@ ${list.map((u, i) => {
     return `image-set(${m[1]} ${newRes}x) ${(+m[3] * k).toFixed(2)} ${(+m[4] * k).toFixed(2)}, ${m[5]}`;
   }
 
+  // CRD only shows the remote cursor while its desktop holds the focus
+  // (".SaCab:focus-within .VCqmx { cursor: var(--cursor-image) }"). Focus often sits
+  // elsewhere here (a pop-up, this extension's section) while CRD still takes input,
+  // so the tab showed the default arrow over Word, Revit, SketchUp… Show it always.
+  let cursorStyle = null;
+  function markCursorTargets() {
+    if (!cursorStyle || !cursorStyle.isConnected) {
+      cursorStyle = document.createElement('style');
+      cursorStyle.id = 'crdmm-cursor';
+      cursorStyle.textContent = '[data-crdmm-cursor]{cursor:var(--cursor-image)}';
+      (document.head || document.documentElement).appendChild(cursorStyle);
+    }
+    for (const u of getUnits().list) {
+      const c = u.el.parentElement;
+      if (c && !('crdmmCursor' in c.dataset)) c.dataset.crdmmCursor = '';
+    }
+  }
+
   function updateCursor() {
     const host = findCursorHost();
     if (!host) return;
@@ -355,6 +377,7 @@ ${list.map((u, i) => {
       if (w) layoutGrid.style.setProperty('--cursor-image', scaleCursor(value, w / m.W));
     }
     for (const v of viewers.values()) v.setCursor && v.setCursor(value);
+    if (dragCursorIndex !== null) applyDragCursor();
   }
 
   // ---------------------------------------------------------------- input
@@ -489,18 +512,63 @@ ${list.map((u, i) => {
     return null;
   }
 
+  // While the drag is held by the CRD tab, Windows shows the tab's cursor even over a
+  // pop-up, and the pop-up gets no mouse events to change it. So while the pointer is
+  // over a pop-up's display, the whole tab takes on the remote cursor, scaled for that
+  // pop-up, and keeps following it as the remote shape changes.
+  // Chrome picks that cursor from the element at the tab's edge where the pointer left,
+  // e.g. a button in this extension's section (hand), so the rule has to reach into
+  // the section's shadow root too: page styles don't.
+  let dragCursorIndex = null, dragCursorStyle = null, dragCursorShadowStyle = null;
+  function setDragCursor(index) {
+    if (index === dragCursorIndex) return;
+    dragCursorIndex = index;
+    applyDragCursor();
+  }
+  function applyDragCursor() {
+    if (dragCursorIndex === null) {
+      if (dragCursorStyle) dragCursorStyle.textContent = '';
+      if (dragCursorShadowStyle) dragCursorShadowStyle.textContent = '';
+      return;
+    }
+    const host = findCursorHost();
+    const value = host ? host.style.getPropertyValue('--cursor-image') : '';
+    const v = viewers.get(dragCursorIndex);
+    // Same size on screen as in the pop-up, also when the two screens use different
+    // Windows scaling: one remote pixel = geom.s pop-up CSS px, in tab CSS px.
+    const cursor = v && v.geom && !v.win.closed
+      ? scaleCursor(value, v.geom.s * v.win.devicePixelRatio / devicePixelRatio) : (value || 'auto');
+    if (!dragCursorStyle || !dragCursorStyle.isConnected) {
+      dragCursorStyle = document.createElement('style');
+      dragCursorStyle.id = 'crdmm-drag-cursor';
+      (document.head || document.documentElement).appendChild(dragCursorStyle);
+    }
+    dragCursorStyle.textContent = `html,html *{cursor:${cursor}!important}`;
+    const shadow = panelHost && panelHost.shadowRoot;
+    if (shadow) {
+      if (!dragCursorShadowStyle || dragCursorShadowStyle.parentNode !== shadow) {
+        dragCursorShadowStyle = document.createElement('style');
+        shadow.appendChild(dragCursorShadowStyle);
+      }
+      dragCursorShadowStyle.textContent = `*,*::before,*::after{cursor:${cursor}!important}`;
+    }
+  }
+
   // A real drag in the CRD tab that has left the tab's display for a popup's display.
   function redirectTabDrag(e) {
-    if (!e.isTrusted || !viewers.size) return;
-    if (e.type === 'mousemove' && !e.buttons) return;
+    if (!e.isTrusted) return; // incl. the events forwarded below: leave the cursor alone
+    if (!viewers.size) return setDragCursor(null);
+    if (e.type === 'mousemove' && !e.buttons) return setDragCursor(null);
     const t = locateOnScreen(e.screenX, e.screenY);
-    if (!t || t.inTab) return; // still over the CRD tab: CRD handles it
+    if (!t || t.inTab) return setDragCursor(null); // still over the CRD tab: CRD handles it
     e.stopImmediatePropagation();
     e.preventDefault();
+    setDragCursor(e.type === 'mouseup' ? null : t.index);
     fireMouse(t.el, e.type, t.p, e, e.button);
   }
   window.addEventListener('mousemove', redirectTabDrag, true);
   window.addEventListener('mouseup', redirectTabDrag, true);
+  window.addEventListener('blur', () => setDragCursor(null));
 
   // ---------------------------------------------------------------- viewer windows
 
@@ -1231,7 +1299,7 @@ textarea{width:100%;box-sizing:border-box;font-family:ui-monospace,Consolas,mono
     applyMainLayout();
     renderPanel(true);
     window.addEventListener('resize', applyMainLayout);
-    console.info('[CRD-MM] ready · local screens:', displays.length);
+    console.info('[CRD-MM] ready · build', BUILD, '· local screens:', displays.length);
 
     // Each step runs on its own, so one that throws (e.g. while CRD tears down a
     // dropped session) can't keep the others, like putting the section back, from running.
@@ -1247,6 +1315,7 @@ textarea{width:100%;box-sizing:border-box;font-family:ui-monospace,Consolas,mono
       step(ensureSection);
       step(watchPanelScroll);
       step(applyMainLayout);
+      step(markCursorTargets);
       if (tick % 4 === 0) step(syncTheme);
       if (tick % 2 === 0) step(renderPanel);
       if (tick % 10 === 0) loadDisplays();
